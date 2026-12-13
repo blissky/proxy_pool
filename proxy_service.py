@@ -275,7 +275,8 @@ class RuntimePool:
 class RequestHeader:
     def __init__(self, data):
         self.data = data
-        first, _, rest = data.partition(b"\r\n")
+        headers, _, self.body = data.partition(b"\r\n\r\n")
+        first, _, rest = headers.partition(b"\r\n")
         pieces = first.decode("latin1", "replace").split()
         self.method = pieces[0].upper() if pieces else ""
         self.target = pieces[1] if len(pieces) > 1 else ""
@@ -285,6 +286,10 @@ class RequestHeader:
                 continue
             key, value = line.split(b":", 1)
             self.headers[key.decode("latin1").lower()] = value.strip().decode("latin1")
+
+    @property
+    def is_tls_request(self):
+        return self.target.lower().startswith(("https://", "wss://"))
 
     @property
     def is_connect(self):
@@ -381,6 +386,24 @@ def _recv_exact(sock, count):
             return None
         data += chunk
     return data
+
+
+def _read_tunnel_prefix(client, data):
+    """Return buffered bytes and whether the tunnel starts with a TLS ClientHello."""
+    if not data:
+        # 服务端先发送数据的协议不能一直等待。未知流量仍需兼容延迟的 TLS 握手。
+        try:
+            data = client.recv(65536)
+        except socket.timeout:
+            return b"", True
+    while len(data) < 6 and (data == b"\x16" or data.startswith(b"\x16\x03")):
+        chunk = client.recv(65536 - len(data))
+        if not chunk:
+            break
+        data += chunk
+    tls = (len(data) >= 6 and data[:2] == b"\x16\x03" and data[2] <= 3
+           and 0 < int.from_bytes(data[3:5], "big") <= 16384 and data[5] == 1)
+    return data, tls
 
 
 def _socks5_choose_method(methods):
@@ -608,74 +631,69 @@ class ProxyServer:
             if not destination:
                 return
             dest_host, dest_port, credentials = destination
+            protocol = "socks5"
+            initial = b""
+            _socks_ok(client)
+        else:
+            header = RequestHeader(first + _recv_until(client))
+            if not header.target:
+                return
+            credentials = header.proxy_credentials()
             node = self.credential_node(*credentials) if credentials else None
             if credentials and node is None:
-                self.logger.warn("8082 SOCKS5 认证失败：凭据不匹配任何活动节点")
-                _socks_fail(client)
+                self.logger.warn("8082 HTTP 认证失败：凭据不匹配任何活动节点")
+                self.reject_http(client)
                 return
-            if node is not None:
-                endpoint = self.endpoint()
-            else:
-                endpoint, node = self.select_node(tls_required=dest_port == 443)
-            if not endpoint or not node:
-                _socks_fail(client)
-                return
-            host, port, _ = endpoint
-            try:
-                upstream = connect_via_proxy(
-                    "socks5", host, port, dest_host, dest_port,
-                    timeout=self.timeout,
-                    proxy_username=node.inbound_username,
-                    proxy_password=node.inbound_password,
-                )
-                _socks_ok(client)
-                sent, received = _relay(client, upstream)
-                self.record_relay(node, sent, received)
-            except Exception as exc:
-                self.pool.failure(node)
-                self.logger.warn("节点 {} 连接失败：{}".format(node.node_id[:12], exc))
-            return
-        header = RequestHeader(first + _recv_until(client))
-        if not header.target:
-            return
-        dest_host, dest_port = header.host_port
-        credentials = header.proxy_credentials()
-        node = self.credential_node(*credentials) if credentials else None
-        if credentials and node is None:
-            self.logger.warn("8082 HTTP 认证失败：凭据不匹配任何活动节点")
-            self.reject_http(client)
-            return
-        if node is not None:
-            endpoint = self.endpoint()
-        else:
-            endpoint, node = self.select_node(tls_required=header.is_connect)
-        if not endpoint or not node:
-            client.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
-            return
-        host, port, _ = endpoint
-        try:
             if header.is_connect:
-                upstream = connect_via_proxy(
-                    "http", host, port, dest_host, dest_port,
-                    timeout=self.timeout,
-                    proxy_username=node.inbound_username,
-                    proxy_password=node.inbound_password,
-                )
+                dest_host, dest_port = header.host_port
+                protocol = "http"
+                initial = header.body
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             else:
+                protocol = None
+
+        if protocol:
+            initial, tls_required = _read_tunnel_prefix(client, initial)
+        else:
+            tls_required = header.is_tls_request
+
+        if credentials:
+            if protocol:
+                node = self.credential_node(*credentials)
+            endpoint = self.endpoint()
+            if node and tls_required and not node.tls:
+                node = None
+        else:
+            endpoint, node = self.select_node(tls_required=tls_required)
+        if not endpoint or not node:
+            if not protocol:
+                client.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+            elif tls_required:
+                self.logger.warn("8082 无可用的 TLS 节点，关闭隧道")
+            return
+
+        host, port, _ = endpoint
+        try:
+            if protocol:
+                upstream = connect_via_proxy(
+                    protocol, host, port, dest_host, dest_port,
+                    timeout=self.timeout,
+                    proxy_username=node.inbound_username,
+                    proxy_password=node.inbound_password,
+                )
+            else:
                 upstream = connect_to_proxy(host, port, self.timeout)
-                upstream.sendall(header.to_upstream(node.inbound_username, node.inbound_password))
-            sent, received = _relay(client, upstream)
-            # 普通 HTTP 请求头已在 relay 前写给节点，同样算客户端发出了数据。
-            self.record_relay(node, sent or not header.is_connect, received)
+                initial = header.to_upstream(node.inbound_username, node.inbound_password)
+            try:
+                if initial:
+                    upstream.sendall(initial)
+                sent, received = _relay(client, upstream)
+                self.record_relay(node, sent + len(initial), received)
+            finally:
+                upstream.close()
         except Exception as exc:
             self.pool.failure(node)
             self.logger.warn("节点 {} 连接失败：{}".format(node.node_id[:12], exc))
-            if header.is_connect:
-                try:
-                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                except OSError:
-                    pass
 
     def run(self, listen, port, stop_event):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

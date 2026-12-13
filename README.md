@@ -29,7 +29,9 @@ docker compose up -d
 
 ## 使用 8082 代理
 
-不带认证时随机选择一个已同步节点。HTTPS（CONNECT 或 SOCKS5 目标端口 443）只会选到支持 TLS 的节点。
+不带认证时，8082 从当前已同步的节点中随机选择出口。HTTP CONNECT 和 SOCKS5 隧道根据首包的 TLS ClientHello 特征选点，目标端口不限。TLS 流量只用支持 TLS 的节点，明文流量可以使用任意节点。普通 HTTP 代理请求中，`https://` 和 `wss://` 目标也要求节点支持 TLS。
+
+8082 先向客户端确认隧道，再等首包、选择出口并连接上游。若在 `PROXY_TIMEOUT` 内没有收到首字节，为兼容延迟到达的握手，只选支持 TLS 的节点。没有合适节点、指定的固定节点不支持所需的 TLS 或上游连接失败时，8082 会关闭隧道。
 
 ```bash
 curl -x http://127.0.0.1:8082 https://www.bing.com -I
